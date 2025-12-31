@@ -1,0 +1,141 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRsend.h>
+#include <vector>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// --- BLE設定 (iPhone用) ---
+#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+const uint16_t kSendPin = 25;
+IRsend irsend(kSendPin);
+
+struct IRData {
+  String name; uint64_t kick; uint64_t pwr; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+
+int currentTab = 0; 
+int selectedMaker = -1;
+String broMessage = "iOS BLE READY";
+bool isTouched = false;
+
+// --- 液晶設定 (HSPI 27番ピン) ---
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); }
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+// --- iPhoneからの指示を受け取った時の処理 ---
+class MyCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      std::string value = pCharacteristic->getValue();
+      if (value.length() > 0) {
+        char cmd = value[0];
+        if (cmd == 'K' || cmd == 'k') { 
+          irsend.send(SONY, 0xA90, 12); // ここを修正しました
+          broMessage = "iOS BT KICK!";
+        }
+      }
+    }
+};
+
+void drawBlobman(int x, int y) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextSize(2);
+  lcd.drawCenterString("^ ^", x, y-45);
+  lcd.drawCenterString(" - ", x, y-20);
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+  if (currentTab == 0) {
+    lcd.drawCenterString("V27 iOS FUSION", 160, 10);
+    drawBlobman(160, 240);
+    lcd.drawRect(60, 340, 200, 60, TFT_WHITE); lcd.drawCenterString("KICK LIST", 160, 360);
+  } else if (currentTab == 1) {
+    lcd.drawCenterString("[ SELECT MAKER ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 60 + (i * 70);
+      lcd.drawRect(20, itemY, 280, 60, TFT_WHITE);
+      lcd.drawCenterString(irList[i].name, 160, itemY + 20);
+    }
+  } else if (currentTab == 2) {
+    IRData &m = irList[selectedMaker];
+    lcd.drawCenterString(m.name + " REMOTE", 160, 10);
+    lcd.fillRect(20, 100, 280, 120, TFT_RED); lcd.drawCenterString("MANUAL KICK", 160, 150);
+  }
+  lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+  lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+  if (currentTab != 0) {
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void setup() {
+  irsend.begin();
+  lcd.init();
+  lcd.setRotation(0);
+  uint16_t cal = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(cal);
+
+  // BLE初期化
+  BLEDevice::init("V27_FUSION_BT");
+  BLEServer *pServer = BLEDevice::createServer();
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+  BLECharacteristic *pCharacteristic = pService->createCharacteristic(
+                                         CHARACTERISTIC_UUID,
+                                         BLECharacteristic::PROPERTY_READ |
+                                         BLECharacteristic::PROPERTY_WRITE |
+                                         BLECharacteristic::PROPERTY_NOTIFY
+                                       );
+  pCharacteristic->setCallbacks(new MyCallbacks());
+  pService->start();
+  pServer->getAdvertising()->start();
+
+  irList.push_back({"SONY", 0xA90, 0xA80, 12, SONY});
+  irList.push_back({"PANASONIC", 0x40040100BCBD, 0x40040100BCBD, 48, PANASONIC});
+  irList.push_back({"LG", 0x20DF10EF, 0x20DF10EF, 32, NEC});
+
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  bool touched = lcd.getTouch(&tx, &ty);
+  if (touched && !isTouched) {
+    isTouched = true;
+    if (currentTab != 0 && tx >= 210 && ty >= 420) { currentTab = 0; drawUI(); }
+    else if (currentTab == 0 && ty >= 340) { currentTab = 1; drawUI(); }
+    else if (currentTab == 1) {
+      for (int i = 0; i < (int)irList.size(); i++) {
+        if (ty >= 60 + (i * 70) && ty <= 120 + (i * 70)) { selectedMaker = i; currentTab = 2; drawUI(); break; }
+      }
+    }
+    else if (currentTab == 2) {
+      IRData &m = irList[selectedMaker];
+      if (ty >= 100 && ty <= 220) { irsend.send(m.type, m.kick, m.bits); broMessage = "SENT: " + m.name; drawUI(); }
+    }
+  }
+  if (!touched) isTouched = false;
+  delay(10);
+}
